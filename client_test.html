@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <title>Messaging Client</title>
+  <script src="https://cdn.socket.io/4.5.0/socket.io.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: Arial, sans-serif; }
+    body { display: flex; height: 100vh; background: #f0f2f5; }
+
+    #sidebar {
+      width: 260px; background: #fff; border-right: 1px solid #ddd;
+      display: flex; flex-direction: column; padding: 16px; gap: 10px;
+    }
+    #sidebar h2 { font-size: 16px; color: #333; }
+    #sidebar input { width: 100%; padding: 7px 10px; border: 1px solid #ccc; border-radius: 6px; font-size: 13px; }
+    #sidebar button {
+      width: 100%; padding: 8px; border: none; border-radius: 6px;
+      background: #0084ff; color: #fff; font-size: 13px; cursor: pointer;
+    }
+    #sidebar button:hover { background: #006fd6; }
+    #sidebar button.danger { background: #e74c3c; }
+    #sidebar button.danger:hover { background: #c0392b; }
+    #status { font-size: 12px; padding: 4px 8px; border-radius: 10px; text-align: center; }
+    #status.online { background: #d4edda; color: #155724; }
+    #status.offline { background: #f8d7da; color: #721c24; }
+    #onlineList { font-size: 12px; color: #555; }
+
+    #main { flex: 1; display: flex; flex-direction: column; }
+
+    #messages {
+      flex: 1; overflow-y: auto; padding: 16px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .msg-bubble {
+      max-width: 60%; padding: 9px 14px; border-radius: 16px;
+      font-size: 14px; line-height: 1.4; position: relative;
+    }
+    .msg-bubble.me {
+      align-self: flex-end; background: #0084ff; color: #fff;
+      border-bottom-right-radius: 4px;
+    }
+    .msg-bubble.other {
+      align-self: flex-start; background: #fff; color: #333;
+      border-bottom-left-radius: 4px; box-shadow: 0 1px 2px rgba(0,0,0,.1);
+    }
+    .msg-meta { font-size: 10px; margin-top: 4px; opacity: .7; }
+    .msg-status { font-size: 10px; margin-top: 2px; text-align: right; opacity: .8; }
+
+    #loadMore {
+      align-self: center; background: #eee; color: #333; border: none;
+      padding: 6px 14px; border-radius: 12px; cursor: pointer; font-size: 12px; margin-bottom: 4px;
+    }
+    #loadMore:hover { background: #ddd; }
+    #loadMore.hidden { display: none; }
+
+    #typingIndicator { padding: 4px 16px; font-size: 12px; color: #888; min-height: 20px; }
+
+    #inputBar {
+      display: flex; gap: 8px; padding: 12px 16px;
+      border-top: 1px solid #ddd; background: #fff;
+    }
+    #inputBar input {
+      flex: 1; padding: 9px 14px; border: 1px solid #ccc;
+      border-radius: 20px; font-size: 14px; outline: none;
+    }
+    #inputBar button {
+      padding: 9px 18px; border: none; border-radius: 20px;
+      background: #0084ff; color: #fff; font-size: 14px; cursor: pointer;
+    }
+    #inputBar button:hover { background: #006fd6; }
+
+    #log {
+      height: 120px; overflow-y: auto; background: #1e1e1e; color: #00ff88;
+      font-size: 11px; font-family: monospace; padding: 8px;
+      border-top: 2px solid #333;
+    }
+    #log p { margin: 1px 0; }
+  </style>
+</head>
+<body>
+
+<div id="sidebar">
+  <h2>⚙️ Connexion</h2>
+  <input id="userId" placeholder="Votre User ID">
+  <button id="btnConnect">Se connecter</button>
+  <button id="btnDisconnect" class="danger">Se déconnecter</button>
+  <div id="connectedUser" style="font-size:14px; font-weight:bold; color:#0084ff; margin:4px 0; display:none;"></div>
+  <div id="status" class="offline">● Hors ligne</div>
+
+  <hr>
+  <h2>💬 Conversation</h2>
+  <input id="convId" placeholder="Conversation ID">
+  <button id="btnJoin">Rejoindre</button>
+
+  <hr>
+  <h2>👥 En ligne dans conv</h2>
+  <div id="onlineList">—</div>
+</div>
+
+<div id="main">
+  <button id="loadMore" class="hidden">⬆ Charger messages précédents</button>
+  <div id="messages"></div>
+  <div id="typingIndicator"></div>
+  <div id="inputBar">
+    <input id="msgInput" placeholder="Écrire un message..." autocomplete="off">
+    <button id="btnSend">Envoyer</button>
+  </div>
+  <div id="log"></div>
+</div>
+
+<script>
+  let socket;
+  let currentUserId = '';
+  let currentConvId = '';
+  let nextCursor = null;
+  let typingTimer = null;
+  let isTyping = false;
+  let usersMap = {};
+
+  function log(text) {
+    const p = document.createElement('p');
+    p.textContent = `[${new Date().toLocaleTimeString()}] ${text}`;
+    document.getElementById('log').appendChild(p);
+    document.getElementById('log').scrollTop = 9999;
+  }
+
+  function displayName(userId) {
+    return usersMap[userId] || userId;
+  }
+
+  function addBubble(messageId, senderId, content, sentAt, status = '') {
+    const div = document.createElement('div');
+    div.className = 'msg-bubble ' + (senderId === currentUserId ? 'me' : 'other');
+    div.dataset.messageId = messageId;
+    const time = sentAt ? new Date(sentAt).toLocaleTimeString() : '';
+    div.innerHTML = `
+      <div>${escapeHtml(content)}</div>
+      <div class="msg-meta">${escapeHtml(displayName(senderId))} · ${time}</div>
+      ${senderId === currentUserId ? `<div class="msg-status" id="st-${messageId}">${status}</div>` : ''}
+    `;
+    document.getElementById('messages').appendChild(div);
+    document.getElementById('messages').scrollTop = 9999;
+    return div;
+  }
+
+  function prependBubble(messageId, senderId, content, sentAt) {
+    const container = document.getElementById('messages');
+    const div = document.createElement('div');
+    div.className = 'msg-bubble ' + (senderId === currentUserId ? 'me' : 'other');
+    div.dataset.messageId = messageId;
+    const time = sentAt ? new Date(sentAt).toLocaleTimeString() : '';
+    div.innerHTML = `
+      <div>${escapeHtml(content)}</div>
+      <div class="msg-meta">${escapeHtml(displayName(senderId))} · ${time}</div>
+    `;
+    const first = container.querySelector('.msg-bubble');
+    container.insertBefore(div, first || null);
+  }
+
+  function updateStatus(messageId, status) {
+    const el = document.getElementById(`st-${messageId}`);
+    if (el) {
+      el.textContent = status === 'delivered' ? '✓✓' : status === 'read' ? '✓✓ Lu' : '✓';
+    }
+  }
+
+  function escapeHtml(str) {
+    return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+
+  function updateOnlineList(users) {
+    const names = users.map(id => displayName(id));
+    document.getElementById('onlineList').textContent = names.length ? names.join(', ') : '—';
+  }
+
+  async function loadUsers() {
+    try {
+      const res = await fetch('http://localhost:3000/api/users');
+      const users = await res.json();
+      users.forEach(u => usersMap[u.user_id] = u.username);
+      log(`${users.length} utilisateurs chargés`);
+    } catch (e) {
+      log('Erreur chargement utilisateurs: ' + e.message);
+    }
+  }
+
+  async function loadHistory(before = null) {
+    if (!currentConvId) return;
+    let url = `http://localhost:3000/api/conversations/${currentConvId}/messages?limit=30`;
+    if (before) url += `&before=${before}`;
+
+    try {
+      const res = await fetch(url);
+      const data = await res.json();
+      const msgs = data.messages || [];
+
+      // Inverser l'ordre : Cassandra retourne DESC (récent → ancien)
+      // On veut ancien en haut, récent en bas
+      const sorted = [...msgs].reverse();
+
+      if (before) {
+        sorted.forEach(m => prependBubble(m.message_id, m.sender_id, m.content, m.sent_at));
+      } else {
+        document.getElementById('messages').innerHTML = '';
+        sorted.forEach(m => {
+          const status = m.sender_id === currentUserId
+            ? (m.status === 'read' ? '✓✓ Lu' : m.status === 'delivered' ? '✓✓' : '✓')
+            : '';
+          addBubble(m.message_id, m.sender_id, m.content, m.sent_at, status);
+        });
+        document.getElementById('messages').scrollTop = 9999;
+      }
+
+      // Émettre message_delivered pour les messages reçus pendant l'absence (comme WhatsApp)
+      if (socket && currentUserId) {
+        const undelivered = msgs.filter(m => m.sender_id !== currentUserId && m.status === 'sent');
+        undelivered.forEach(m => {
+          const msgId = typeof m.message_id === 'object' ? m.message_id.toString() : m.message_id;
+          socket.emit('message_delivered', { convId: currentConvId, messageId: msgId });
+        });
+        if (undelivered.length > 0) {
+          log(`✓✓ Accusé de réception envoyé pour ${undelivered.length} message(s) reçu(s) hors ligne`);
+        }
+      }
+
+      nextCursor = data.nextCursor || null;
+      document.getElementById('loadMore').classList.toggle('hidden', !nextCursor);
+      log(`Historique chargé (${msgs.length} msgs) — source: ${data.source}`);
+    } catch (e) {
+      log('Erreur chargement historique: ' + e.message);
+    }
+  }
+
+  document.getElementById('btnConnect').onclick = async () => {
+    currentUserId = document.getElementById('userId').value.trim();
+    if (!currentUserId) return alert('Entrez un User ID');
+
+    await loadUsers();
+
+    socket = io('http://localhost:3000', { auth: { userId: currentUserId } });
+
+    socket.on('connect', () => {
+      const name = displayName(currentUserId);
+      document.getElementById('status').textContent = '● En ligne';
+      document.getElementById('status').className = 'online';
+      document.getElementById('connectedUser').textContent = '👤 ' + name;
+      document.getElementById('connectedUser').style.display = 'block';
+      document.title = 'Chat — ' + name;
+      log('Connecté en tant que ' + name);
+    });
+
+    socket.on('new_message', (msg) => {
+      if (msg.senderId === currentUserId) return;
+      addBubble(msg.messageId, msg.senderId, msg.content, msg.sentAt);
+      socket.emit('message_delivered', { convId: msg.convId, messageId: msg.messageId });
+      log(`Nouveau message de ${displayName(msg.senderId)}`);
+    });
+
+    socket.on('message_status', (data) => {
+      updateStatus(data.messageId, data.status);
+      log(`Statut msg ${data.messageId.substring(0,8)}... → ${data.status}`);
+    });
+
+    socket.on('user_presence', (data) => {
+      log(`👤 ${displayName(data.userId)} est ${data.online ? 'en ligne' : 'hors ligne'}`);
+    });
+
+    socket.on('online_users', (data) => {
+      updateOnlineList(data.onlineUsers);
+      const names = data.onlineUsers.map(id => displayName(id));
+      log(`Utilisateurs en ligne dans conv: ${names.join(', ') || 'aucun'}`);
+    });
+
+    socket.on('user_typing', (data) => {
+      document.getElementById('typingIndicator').textContent =
+        data.typing ? `✏️ ${displayName(data.userId)} est en train d'écrire...` : '';
+    });
+
+    socket.on('disconnect', () => {
+      document.getElementById('status').textContent = '● Hors ligne';
+      document.getElementById('status').className = 'offline';
+      document.getElementById('connectedUser').style.display = 'none';
+      document.title = 'Messaging Client';
+      log('Déconnecté');
+    });
+  };
+
+  document.getElementById('btnJoin').onclick = async () => {
+    const convId = document.getElementById('convId').value.trim();
+    if (!convId || !socket) return;
+    currentConvId = convId;
+    nextCursor = null;
+    socket.emit('join_conversations', [convId]);
+    log(`Rejoint conversation ${convId}`);
+    await loadHistory();
+  };
+
+  document.getElementById('loadMore').onclick = async () => {
+    if (nextCursor) await loadHistory(nextCursor);
+  };
+
+  document.getElementById('btnSend').onclick = sendMessage;
+  document.getElementById('msgInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') sendMessage();
+  });
+
+  function sendMessage() {
+    const content = document.getElementById('msgInput').value.trim();
+    if (!content || !currentConvId || !socket) return;
+
+    const tempId = 'temp-' + Date.now();
+    addBubble(tempId, currentUserId, content, new Date().toISOString(), '⏳');
+
+    socket.emit('send_message', { convId: currentConvId, content }, (response) => {
+      if (response.error) {
+        log('Erreur envoi: ' + response.error);
+      } else {
+        const el = document.querySelector(`[data-message-id="${tempId}"]`);
+        if (el) {
+          el.dataset.messageId = response.messageId;
+          const st = el.querySelector('.msg-status');
+          if (st) {
+            st.id = `st-${response.messageId}`;
+            st.textContent = '✓ Envoyé';
+          }
+        }
+        log(`Message envoyé: ${response.messageId.substring(0,8)}...`);
+      }
+    });
+
+    document.getElementById('msgInput').value = '';
+    stopTyping();
+  }
+
+  document.getElementById('msgInput').addEventListener('input', () => {
+    if (!socket || !currentConvId) return;
+    if (!isTyping) {
+      isTyping = true;
+      socket.emit('typing_start', { convId: currentConvId });
+    }
+    clearTimeout(typingTimer);
+    typingTimer = setTimeout(stopTyping, 2000);
+  });
+
+  function stopTyping() {
+    if (isTyping) {
+      isTyping = false;
+      if (socket && currentConvId) socket.emit('typing_stop', { convId: currentConvId });
+    }
+    clearTimeout(typingTimer);
+  }
+
+  document.getElementById('btnDisconnect').onclick = () => {
+    if (socket) socket.disconnect();
+  };
+</script>
+</body>
+</html>
